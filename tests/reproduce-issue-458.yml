@@ -1,0 +1,84 @@
+---
+- name: Reproduce issue 458 <https://github.com/geerlingguy/ansible-role-php/issues/458>
+  hosts: all
+  become: true
+  vars:
+    php_enable_webserver: false
+    php_enable_php_fpm: true
+    php_packages:
+      - "php{{ php_default_version_debian }}-fpm"
+      - "php{{ php_default_version_debian }}-opcache"
+    php_enable_apc: false
+    php_packages_extra:
+      - libfcgi-bin
+    php_opcache_revalidate_freq: "2"
+    freq: "17"
+  pre_tasks:
+    - name: Confirm the test target and a distinct OPcache setting
+      ansible.builtin.assert:
+        that:
+          - ansible_facts.distribution == 'Ubuntu'
+          - ansible_facts.distribution_version == '24.04'
+          - (freq | string) != php_opcache_revalidate_freq
+  roles:
+    - role: "{{ playbook_dir }}/.."
+  tasks:
+    - name: Finish provisioning before measuring the baseline
+      ansible.builtin.meta: flush_handlers
+
+    - name: Read the effective setting and master PID before deployment
+      ansible.builtin.shell: &probe |
+        set -eu
+        script=$(mktemp /run/php/opcache-probe.XXXXXXXX.php)
+        trap 'rm -f "$script"' EXIT
+        echo '<?php echo PHP_EOL, ini_get("opcache.revalidate_freq"), PHP_EOL;' > "$script"
+        chmod 0644 "$script"
+        SCRIPT_FILENAME="$script" REQUEST_METHOD=GET cgi-fcgi -bind -connect \
+          {{ php_fpm_listen | quote }}
+        cat /run/php/{{ php_fpm_daemon | quote }}.pid
+      register: before
+      changed_when: false
+
+    - name: Verify the pool loaded the baseline
+      ansible.builtin.assert:
+        that: before.stdout_lines[-2] == php_opcache_revalidate_freq
+
+    - name: Apply only the role's OPcache configuration
+      ansible.builtin.include_role: &opcache_tasks
+        name: "{{ playbook_dir }}/.."
+        tasks_from: configure-opcache
+      vars: &changed_setting
+        php_opcache_revalidate_freq: "{{ freq }}"
+
+    - name: Run any notified handlers before probing FPM again
+      ansible.builtin.meta: flush_handlers
+
+    - name: Read the effective setting and master PID after deployment
+      ansible.builtin.shell: *probe
+      register: after
+      changed_when: false
+
+    - name: Verify the requested setting and restart behavior
+      ansible.builtin.assert:
+        that:
+          - after.stdout_lines[-2] == (freq | string)
+          - before.stdout_lines[-1] != after.stdout_lines[-1]
+        fail_msg: >-
+          Requested {{ freq }}. FPM returned setting and PID
+          {{ before.stdout_lines[-2:] }} before and {{ after.stdout_lines[-2:] }} after.
+
+    - name: Reapply the same OPcache configuration
+      ansible.builtin.include_role: *opcache_tasks
+      vars: *changed_setting
+
+    - name: Run any handlers from the repeat deployment
+      ansible.builtin.meta: flush_handlers
+
+    - name: Probe FPM after the repeat deployment
+      ansible.builtin.shell: *probe
+      register: repeated
+      changed_when: false
+
+    - name: Verify the repeat kept the effective setting and master PID
+      ansible.builtin.assert:
+        that: repeated.stdout_lines[-2:] == after.stdout_lines[-2:]

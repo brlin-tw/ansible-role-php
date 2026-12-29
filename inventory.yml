@@ -1,0 +1,6 @@
+all:
+  hosts:
+    test:
+      ansible_host: 192.168.56.219
+      ansible_user: vagrant
+      ansible_password: vagrant
